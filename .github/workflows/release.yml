@@ -1,0 +1,101 @@
+# @author kongweiguang
+# Kerminal 外部插件四平台自动构建、校验与发布工作流（需配置仓库变量 KERMINAL_SDK_REF）。
+name: Release Kerminal plugin
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kerminal-plugin-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Validate tag and choose platforms
+    runs-on: ubuntu-22.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      sdk_repository: ${{ steps.plan.outputs.sdk_repository }}
+      sdk_ref: ${{ steps.plan.outputs.sdk_ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate release input
+        id: plan
+        shell: bash
+        env:
+          SDK_REPOSITORY: ${{ vars.KERMINAL_SDK_REPOSITORY || 'kongweiguang/Kerminal' }}
+          SDK_REF: ${{ vars.KERMINAL_SDK_REF }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re
+          with open('kerminal-plugin.json', encoding='utf-8') as f:
+              manifest = json.load(f)
+          version = manifest['version']
+          if os.environ['GITHUB_REF_NAME'] != 'v' + version:
+              raise SystemExit('tag must equal v + manifest version')
+          revision = os.environ['SDK_REF']
+          if not re.fullmatch(r'[0-9a-fA-F]{40}', revision):
+              raise SystemExit('KERMINAL_SDK_REF must be a 40-char commit SHA')
+          include = [
+              {'platform': 'windows-x86_64', 'runner': 'windows-latest', 'target': 'x86_64-pc-windows-msvc'},
+              {'platform': 'linux-x86_64', 'runner': 'ubuntu-22.04', 'target': 'x86_64-unknown-linux-gnu'},
+              {'platform': 'macos-x86_64', 'runner': 'macos-15-intel', 'target': 'x86_64-apple-darwin'},
+              {'platform': 'macos-aarch64', 'runner': 'macos-15', 'target': 'aarch64-apple-darwin'},
+          ]
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+              print('matrix=' + json.dumps({'include': include}, separators=(',', ':')), file=out)
+              print('sdk_repository=' + os.environ['SDK_REPOSITORY'], file=out)
+              print('sdk_ref=' + revision, file=out)
+          PY
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ needs.plan.outputs.sdk_repository }}
+          ref: ${{ needs.plan.outputs.sdk_ref }}
+          path: .kerminal-sdk
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build CLI and verify locked dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          cargo build --release --manifest-path .kerminal-sdk/sdk/cli/Cargo.toml
+      - name: Run tests, build, check, package, and conformance
+        shell: bash
+        run: |
+          set -euo pipefail
+          CLI=".kerminal-sdk/target/release/kerminal-plugin"
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then CLI="${CLI}.exe"; fi
+          cargo test --locked
+          "$CLI" build --platform "${{ matrix.platform }}"
+          "$CLI" check .kerminal/build --platform "${{ matrix.platform }}"
+          "$CLI" package --platform "${{ matrix.platform }}"
+          BIN=".kerminal/build/bin/kerminal-plugin-sidecar"
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then BIN="${BIN}.exe"; fi
+          "$CLI" conformance "$BIN"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kplugin-${{ matrix.platform }}
+          path: .kerminal/packages/*.kplugin

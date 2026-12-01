@@ -1,0 +1,517 @@
+{
+  "schema": 1,
+  "data": {
+    "top_badge": "",
+    "top_is_direct": false,
+    "top_is_relay": false,
+    "top_is_idle": true,
+    "relay_hint": "",
+    "error": null,
+    "show_error": false,
+
+    "send_kind": "file",
+    "send_is_file": true,
+    "send_is_dir": false,
+    "send_file_path": "",
+    "send_dir_path": "",
+    "send_active_path": "",
+    "send_editable": true,
+    "send_starting": false,
+    "send_stopping": false,
+    "send_active": false,
+    "send_show_ticket": false,
+    "send_show_progress": false,
+    "send_completed": false,
+    "send_target_name": "",
+    "send_summary": "",
+    "send_ticket": "",
+    "send_copy_label": "Copy ticket",
+    "send_path_badge": "",
+    "send_path_direct": false,
+    "send_path_relay": false,
+    "send_path_waiting": true,
+    "send_progress": 0,
+    "send_progress_text": "",
+    "send_done_notice": "",
+
+    "recv_ticket": "",
+    "recv_save_dir": "",
+    "recv_editable": true,
+    "recv_connecting": false,
+    "recv_preview": false,
+    "recv_receiving": false,
+    "recv_cancelling": false,
+    "recv_completed": false,
+    "recv_preview_name": "",
+    "recv_summary": "",
+    "recv_path_badge": "",
+    "recv_path_direct": false,
+    "recv_path_relay": false,
+    "recv_path_connecting": false,
+    "recv_progress": 0,
+    "recv_progress_text": "",
+    "recv_done_notice": ""
+  },
+  "root": {
+    "type": "scroll",
+    "appearance": "inset",
+    "action_error": "$error",
+    "child": {
+      "type": "stack",
+      "gap": "md",
+      "children": [
+        {
+          "type": "row",
+          "appearance": "header",
+          "gap": "sm",
+          "children": [
+            {
+              "type": "text",
+              "appearance": "title",
+              "text": "%tool.title%"
+            },
+            {
+              "type": "badge",
+              "text": "$top_badge",
+              "tone": "success",
+              "visible": "$top_is_direct"
+            },
+            {
+              "type": "badge",
+              "text": "$top_badge",
+              "tone": "warning",
+              "visible": "$top_is_relay"
+            },
+            {
+              "type": "badge",
+              "text": "$top_badge",
+              "tone": "muted",
+              "visible": "$top_is_idle"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "appearance": "value",
+          "text": "$error",
+          "tone": "danger",
+          "visible": "$show_error"
+        },
+        {
+          "type": "tabs",
+          "tabs": [
+            {
+              "id": "send",
+              "title": "%tab.send%",
+              "content": {
+                "type": "stack",
+                "gap": "md",
+                "children": [
+                  {
+                    "type": "section",
+                    "title": "",
+                    "appearance": "grouped",
+                    "gap": "md",
+                    "visible": "$send_editable",
+                    "children": [
+                      {
+                        "type": "select",
+                        "bind": "send_kind",
+                        "label": "%field.send_kind%",
+                        "on_change": "send-kind-changed",
+                        "options": [
+                          {
+                            "label": "%option.file%",
+                            "value": "file"
+                          },
+                          {
+                            "label": "%option.directory%",
+                            "value": "directory"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "path",
+                        "bind": "send_file_path",
+                        "label": "%field.file%",
+                        "mode": "open",
+                        "visible": "$send_is_file"
+                      },
+                      {
+                        "type": "path",
+                        "bind": "send_dir_path",
+                        "label": "%field.folder%",
+                        "mode": "directory",
+                        "visible": "$send_is_dir"
+                      },
+                      {
+                        "type": "button",
+                        "action": "send-start",
+                        "requires_text": "$send_file_path",
+                        "label": "%action.create_share%",
+                        "icon": "send",
+                        "variant": "primary",
+                        "busy": "$send_starting",
+                        "visible": "$send_is_file"
+                      },
+                      {
+                        "type": "button",
+                        "action": "send-start",
+                        "requires_text": "$send_dir_path",
+                        "label": "%action.create_share%",
+                        "icon": "send",
+                        "variant": "primary",
+                        "busy": "$send_starting",
+                        "visible": "$send_is_dir"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "section",
+                    "title": "",
+                    "appearance": "grouped",
+                    "gap": "md",
+                    "visible": "$send_active",
+                    "children": [
+                      {
+                        "type": "keyvalue",
+                        "label": "%field.target%",
+                        "value": "$send_target_name"
+                      },
+                      {
+                        "type": "keyvalue",
+                        "label": "%field.size%",
+                        "value": "$send_summary"
+                      },
+                      {
+                        "type": "row",
+                        "appearance": "between",
+                        "gap": "sm",
+                        "children": [
+                          {
+                            "type": "text",
+                            "appearance": "label",
+                            "text": "%field.path_status%"
+                          },
+                          {
+                            "type": "badge",
+                            "text": "$send_path_badge",
+                            "tone": "success",
+                            "visible": "$send_path_direct"
+                          },
+                          {
+                            "type": "badge",
+                            "text": "$send_path_badge",
+                            "tone": "warning",
+                            "visible": "$send_path_relay"
+                          },
+                          {
+                            "type": "badge",
+                            "text": "$send_path_badge",
+                            "tone": "muted",
+                            "visible": "$send_path_waiting"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "keyvalue",
+                        "label": "%field.ticket%",
+                        "value": "$send_ticket",
+                        "copyable": true,
+                        "monospace": true,
+                        "visible": "$send_show_ticket"
+                      },
+                      {
+                        "type": "row",
+                        "gap": "sm",
+                        "visible": "$send_show_ticket",
+                        "children": [
+                          {
+                            "type": "button",
+                            "action": "send-copy-ticket",
+                            "label": "$send_copy_label",
+                            "icon": "copy",
+                            "variant": "primary"
+                          },
+                          {
+                            "type": "button",
+                            "action": "send-stop",
+                            "label": "%action.stop_share%",
+                            "icon": "circle-stop",
+                            "variant": "secondary",
+                            "busy": "$send_stopping"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "stack",
+                        "gap": "sm",
+                        "visible": "$send_show_progress",
+                        "children": [
+                          {
+                            "type": "progress",
+                            "value": "$send_progress",
+                            "max": 100
+                          },
+                          {
+                            "type": "text",
+                            "appearance": "caption",
+                            "tone": "muted",
+                            "text": "$send_progress_text"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "notice",
+                        "text": "$send_done_notice",
+                        "tone": "success",
+                        "visible": "$send_completed"
+                      },
+                      {
+                        "type": "button",
+                        "action": "send-reset",
+                        "label": "%action.share_another%",
+                        "icon": "refresh-cw",
+                        "variant": "primary",
+                        "visible": "$send_completed"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "text",
+                    "appearance": "caption",
+                    "tone": "muted",
+                    "text": "$relay_hint"
+                  }
+                ]
+              }
+            },
+            {
+              "id": "receive",
+              "title": "%tab.receive%",
+              "content": {
+                "type": "stack",
+                "gap": "md",
+                "children": [
+                  {
+                    "type": "section",
+                    "title": "",
+                    "appearance": "grouped",
+                    "gap": "md",
+                    "visible": "$recv_editable",
+                    "children": [
+                      {
+                        "type": "input",
+                        "bind": "recv_ticket",
+                        "label": "%field.ticket%",
+                        "placeholder": "%placeholder.ticket%",
+                        "on_submit": "recv-connect"
+                      },
+                      {
+                        "type": "path",
+                        "bind": "recv_save_dir",
+                        "label": "%field.save_dir%",
+                        "mode": "directory"
+                      },
+                      {
+                        "type": "row",
+                        "gap": "sm",
+                        "children": [
+                          {
+                            "type": "button",
+                            "action": "recv-connect",
+                            "requires_text": "$recv_ticket",
+                            "label": "%action.connect_preview%",
+                            "icon": "download",
+                            "variant": "primary",
+                            "busy": "$recv_connecting"
+                          },
+                          {
+                            "type": "button",
+                            "action": "recv-paste-ticket",
+                            "label": "%action.paste_ticket%",
+                            "icon": "clipboard",
+                            "variant": "secondary"
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "type": "section",
+                    "title": "",
+                    "appearance": "grouped",
+                    "gap": "md",
+                    "visible": "$recv_preview",
+                    "children": [
+                      {
+                        "type": "keyvalue",
+                        "label": "%field.target%",
+                        "value": "$recv_preview_name"
+                      },
+                      {
+                        "type": "keyvalue",
+                        "label": "%field.size%",
+                        "value": "$recv_summary"
+                      },
+                      {
+                        "type": "keyvalue",
+                        "label": "%field.save_dir%",
+                        "value": "$recv_save_dir"
+                      },
+                      {
+                        "type": "row",
+                        "appearance": "between",
+                        "gap": "sm",
+                        "children": [
+                          {
+                            "type": "text",
+                            "appearance": "label",
+                            "text": "%field.path_status%"
+                          },
+                          {
+                            "type": "badge",
+                            "text": "$recv_path_badge",
+                            "tone": "success",
+                            "visible": "$recv_path_direct"
+                          },
+                          {
+                            "type": "badge",
+                            "text": "$recv_path_badge",
+                            "tone": "warning",
+                            "visible": "$recv_path_relay"
+                          },
+                          {
+                            "type": "badge",
+                            "text": "$recv_path_badge",
+                            "tone": "muted",
+                            "visible": "$recv_path_connecting"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "row",
+                        "gap": "sm",
+                        "children": [
+                          {
+                            "type": "button",
+                            "action": "recv-confirm",
+                            "label": "%action.start_receive%",
+                            "icon": "download",
+                            "variant": "primary"
+                          },
+                          {
+                            "type": "button",
+                            "action": "recv-cancel",
+                            "label": "%action.cancel%",
+                            "icon": "x",
+                            "variant": "secondary"
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "type": "section",
+                    "title": "",
+                    "appearance": "grouped",
+                    "gap": "md",
+                    "visible": "$recv_receiving",
+                    "children": [
+                      {
+                        "type": "keyvalue",
+                        "label": "%field.target%",
+                        "value": "$recv_preview_name"
+                      },
+                      {
+                        "type": "row",
+                        "appearance": "between",
+                        "gap": "sm",
+                        "children": [
+                          {
+                            "type": "text",
+                            "appearance": "label",
+                            "text": "%field.path_status%"
+                          },
+                          {
+                            "type": "badge",
+                            "text": "$recv_path_badge",
+                            "tone": "success",
+                            "visible": "$recv_path_direct"
+                          },
+                          {
+                            "type": "badge",
+                            "text": "$recv_path_badge",
+                            "tone": "warning",
+                            "visible": "$recv_path_relay"
+                          },
+                          {
+                            "type": "badge",
+                            "text": "$recv_path_badge",
+                            "tone": "muted",
+                            "visible": "$recv_path_connecting"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "progress",
+                        "value": "$recv_progress",
+                        "max": 100
+                      },
+                      {
+                        "type": "text",
+                        "appearance": "caption",
+                        "tone": "muted",
+                        "text": "$recv_progress_text"
+                      },
+                      {
+                        "type": "button",
+                        "action": "recv-cancel",
+                        "label": "%action.cancel_receive%",
+                        "icon": "circle-stop",
+                        "variant": "secondary",
+                        "busy": "$recv_cancelling"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "section",
+                    "title": "",
+                    "appearance": "grouped",
+                    "gap": "md",
+                    "visible": "$recv_completed",
+                    "children": [
+                      {
+                        "type": "notice",
+                        "text": "$recv_done_notice",
+                        "tone": "success"
+                      },
+                      {
+                        "type": "keyvalue",
+                        "label": "%field.save_dir%",
+                        "value": "$recv_save_dir"
+                      },
+                      {
+                        "type": "button",
+                        "action": "recv-reset",
+                        "label": "%action.receive_another%",
+                        "icon": "refresh-cw",
+                        "variant": "primary"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "text",
+                    "appearance": "caption",
+                    "tone": "muted",
+                    "text": "$relay_hint"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

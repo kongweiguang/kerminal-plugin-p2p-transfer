@@ -1,0 +1,50 @@
+# @author kongweiguang
+[package]
+name = "kerminal-plugin-p2p-transfer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "GPL-3.0-or-later"
+publish = false
+
+[[bin]]
+# 宿主构建脚本按这个固定名字查找产物，改名会让 build/package 找不到 Sidecar。
+name = "kerminal-plugin-sidecar"
+path = "src/main.rs"
+
+[dependencies]
+# 与官方模板一致，固定检出到 .kerminal-sdk/ 的 SDK 副本；发布工作流把同一路径检出为
+# 指定的 40 位提交，避免开发机工作树与 CI 使用的 SDK 版本漂移。
+kerminal-plugin-sdk = { path = ".kerminal-sdk/sdk/rust" }
+iroh = "1"
+blake3 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "sync", "time", "net"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+base64 = "0.22"
+getrandom = "0.3"
+subtle = "2"
+sys-locale = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+# 句柄相对的目录操作需要 NT API 与重解析点标志，std 没有对应封装。
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+] }
+
+[target.'cfg(unix)'.dependencies]
+# openat / renameat_with / fstatat 是逐段 no-follow 与原子不覆盖提交的唯一稳定入口。
+rustix = { version = "1.1", features = ["fs", "stdio"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+# 插件独立构建，不隐式加入放置目录外层的工作区。
+[workspace]
+exclude = [".kerminal-sdk"]

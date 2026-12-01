@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "P2P File Transfer Settings",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "relay_mode": {
+      "type": "string",
+      "title": "中继模式 / Relay Mode",
+      "description": "default: 公共中继（自动尝试直连打洞）；custom: 仅使用自定义 iroh-relay；disabled: 禁用公网中继（仅局域网直连）",
+      "enum": ["default", "custom", "disabled"],
+      "default": "default"
+    },
+    "custom_relay_urls": {
+      "type": "string",
+      "title": "自定义中继地址 / Custom Relay URLs",
+      "description": "当模式为 custom 时生效，多个 https://relay.example.com 用逗号分隔",
+      "default": ""
+    },
+    "default_save_dir": {
+      "type": "string",
+      "title": "默认保存目录 / Default Save Directory",
+      "description": "接收文件时的默认保存目录；留空时使用系统下载目录",
+      "default": ""
+    },
+    "session_ttl_minutes": {
+      "type": "integer",
+      "title": "分享有效期（分钟）/ Share TTL (minutes)",
+      "description": "单次分享的最长有效时间，超时自动停止并吊销取件码（5–240 分钟）",
+      "minimum": 5,
+      "maximum": 240,
+      "default": 30
+    },
+    "allow_multi_receive": {
+      "type": "boolean",
+      "title": "允许多次接收 / Allow Multiple Receivers",
+      "description": "关闭时（默认更安全）单次分享被一名接收方完整下载后自动结束；开启后在有效期内允许重复拉取",
+      "default": false
+    }
+  }
+}

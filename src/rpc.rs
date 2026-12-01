@@ -1,4 +1,4 @@
-//! Kerminal 插件 SDK JSON-RPC 视图桥接：处理打开、动作分发、剪贴板、设置同步与实时推送。
+//! Kerminal 插件 SDK JSON-RPC 视图桥接：处理打开、按领域局部 Patch 分发、剪贴板、设置同步与实时推送。
 //! @author kongweiguang
 
 use std::sync::{Arc, Once};
@@ -12,7 +12,10 @@ use crate::{
     config::VIEW_ID,
     error::{AppError, ErrorCode},
     service::Controller,
-    state::{SendKind, project_progress_patch, project_view_data},
+    state::{
+        SendKind, project_progress_patch, project_recv_action_patch, project_send_action_patch,
+        project_view_data,
+    },
     transport::PluginSettings,
 };
 
@@ -20,12 +23,24 @@ const ERROR_BUSINESS: i32 = -32010;
 const ERROR_CANCELLED: i32 = -32002;
 const ERROR_INVALID_PARAMS: i32 = -32602;
 
-/// 视图实例注册表：支持多窗口同时打开面板，并由单一后台监听任务节流广播状态更新。
+/// 视图实例注册表：支持多窗口同时打开面板，并由单一后台监听任务节流广播只读运行态更新。
 pub struct ViewRegistry {
     controller: Arc<Controller>,
     instances: Mutex<Vec<String>>,
     context: Mutex<Option<Context>>,
     watcher_started: Once,
+}
+
+/// 区分不同动作回执应覆盖的字段作用域，从根本上避免跨页签或同页签未提交草稿被误清空。
+#[derive(Clone, Copy)]
+enum PatchScope {
+    Send {
+        include_paths: bool,
+    },
+    Receive {
+        include_ticket: bool,
+        include_save_dir: bool,
+    },
 }
 
 impl ViewRegistry {
@@ -67,7 +82,6 @@ impl ViewRegistry {
         }
         self.spawn_update_watcher();
 
-        // 从宿主拉取最新插件设置（失败时保留默认安全配置，不阻断面板打开）。
         if let Ok(settings) = fetch_host_settings(context, cancel.clone()).await {
             let _ = self.controller.set_settings(settings).await;
         }
@@ -114,7 +128,7 @@ impl ViewRegistry {
         }))
     }
 
-    /// 响应宿主 `view.action`：执行业务动作、广播跨窗口状态并返回增量补丁。
+    /// 响应宿主 `view.action`：执行业务动作，返回与当前操作领域匹配的局部增量补丁。
     pub async fn action(
         self: &Arc<Self>,
         context: &Context,
@@ -132,17 +146,21 @@ impl ViewRegistry {
         }
         *self.context.lock().await = Some(context.clone());
 
+        let scope = patch_scope_for_action(action);
         let outcome = self.dispatch(context, action, &payload, cancel).await;
         let snap = self.controller.state.snapshot().map_err(map_app_error)?;
-        let patch = project_view_data(&snap);
+        let patch = build_scoped_patch(&snap, scope);
 
-        self.broadcast_to_others(context, caller.as_deref(), patch.clone())
-            .await;
+        // 广播给其他打开的窗口时，绝不覆盖其他窗口里的未提交草稿（例如粘贴动作只属于调用窗口）。
+        if !matches!(action, "recv-paste-ticket" | "send-copy-ticket") {
+            let broadcast_patch = project_progress_patch(&snap);
+            self.broadcast_to_others(context, caller.as_deref(), broadcast_patch)
+                .await;
+        }
 
         match outcome {
             Ok(()) => Ok(json!({ "patch": patch })),
             Err(err) => {
-                // 动作返回协议错误时，宿主不会自动提交 patch；补推一份 view.update 给调用窗口以展示内联错误。
                 if let Some(caller) = caller.as_deref() {
                     let _ = context
                         .notify("view.update", json!({ "instance": caller, "patch": patch }))
@@ -167,10 +185,24 @@ impl ViewRegistry {
                     .and_then(Value::as_str)
                     .map(SendKind::parse)
                     .unwrap_or_default();
+                let file_draft = payload
+                    .get("send_file_path")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let dir_draft = payload
+                    .get("send_dir_path")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
                 self.controller
                     .state
                     .update(|snap| {
                         snap.send.kind = kind;
+                        if let Some(path) = file_draft {
+                            snap.send.file_path = path;
+                        }
+                        if let Some(path) = dir_draft {
+                            snap.send.dir_path = path;
+                        }
                         snap.error = None;
                     })
                     .map_err(map_app_error)?;
@@ -337,6 +369,42 @@ impl ViewRegistry {
                 )
                 .await;
         }
+    }
+}
+
+fn patch_scope_for_action(action: &str) -> PatchScope {
+    match action {
+        "send-kind-changed" => PatchScope::Send {
+            include_paths: false,
+        },
+        "send-start" | "send-stop" | "send-reset" | "send-copy-ticket" => PatchScope::Send {
+            include_paths: false,
+        },
+        "recv-paste-ticket" => PatchScope::Receive {
+            include_ticket: true,
+            include_save_dir: false,
+        },
+        "recv-reset" => PatchScope::Receive {
+            include_ticket: true,
+            include_save_dir: false,
+        },
+        "recv-connect" | "recv-confirm" | "recv-cancel" => PatchScope::Receive {
+            include_ticket: false,
+            include_save_dir: false,
+        },
+        _ => PatchScope::Send {
+            include_paths: false,
+        },
+    }
+}
+
+fn build_scoped_patch(snap: &crate::state::PanelSnapshot, scope: PatchScope) -> Value {
+    match scope {
+        PatchScope::Send { include_paths } => project_send_action_patch(snap, include_paths),
+        PatchScope::Receive {
+            include_ticket,
+            include_save_dir,
+        } => project_recv_action_patch(snap, include_ticket, include_save_dir),
     }
 }
 

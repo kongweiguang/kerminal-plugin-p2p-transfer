@@ -317,6 +317,7 @@ impl ReceiveRoot {
         Ok(StagingGuard {
             dir: current,
             file: Some(file),
+            identity_handle: None,
             staging,
             committed: false,
         })
@@ -327,29 +328,49 @@ impl ReceiveRoot {
 pub struct StagingGuard {
     dir: DirHandle,
     file: Option<File>,
+    /// 当写句柄移交给异步 `tokio::fs::File` 时保留的同对象克隆句柄，用于在取消/出错 Drop 时按文件身份安全清理。
+    identity_handle: Option<File>,
     staging: String,
     committed: bool,
 }
 
 impl StagingGuard {
-    /// 获取可写文件句柄引用，供流式写入接收到的字节。
+    /// 获取可写文件句柄引用，供同步测试或小块写入使用。
     pub fn file_mut(&mut self) -> AppResult<&mut File> {
         self.file
             .as_mut()
             .ok_or_else(|| AppError::new(ErrorCode::Io, "staging file unavailable"))
     }
 
-    /// 刷盘后以「原子不覆盖」方式提交为最终文件名，返回最终实际落盘名。
-    pub fn commit(mut self, desired_name: &str) -> AppResult<String> {
-        validate_segment(desired_name)?;
+    /// 将写句柄安全移交给 `tokio::fs::File` 做无阻塞异步写入，同时保留一份身份句柄供取消时清理。
+    pub fn take_async_writer(&mut self) -> AppResult<tokio::fs::File> {
         let file = self
             .file
             .take()
-            .ok_or_else(|| AppError::new(ErrorCode::Io, "staging file already consumed"))?;
+            .ok_or_else(|| AppError::new(ErrorCode::Io, "staging file already taken"))?;
+        let identity = file.try_clone().map_err(AppError::io)?;
+        self.identity_handle = Some(identity);
+        Ok(tokio::fs::File::from_std(file))
+    }
+
+    /// 异步写入完成后归还写句柄并执行刷盘与「原子不覆盖」提交；此方法应在 `spawn_blocking` 中调用。
+    pub fn commit_returned(mut self, file: File, desired_name: &str) -> AppResult<String> {
+        validate_segment(desired_name)?;
+        // 先释放辅助身份句柄，确保重命名时仅持有唯一写句柄。
+        drop(self.identity_handle.take());
         file.sync_all().map_err(AppError::io)?;
         let committed_name = self.dir.commit_staging(file, &self.staging, desired_name)?;
         self.committed = true;
         Ok(committed_name)
+    }
+
+    /// 同步路径便捷提交：刷盘后以「原子不覆盖」方式提交为最终文件名，返回最终实际落盘名。
+    pub fn commit(mut self, desired_name: &str) -> AppResult<String> {
+        let file = self
+            .file
+            .take()
+            .ok_or_else(|| AppError::new(ErrorCode::Io, "staging file already consumed"))?;
+        self.commit_returned(file, desired_name)
     }
 }
 
@@ -359,7 +380,7 @@ impl Drop for StagingGuard {
         if self.committed {
             return;
         }
-        if let Some(owned) = self.file.take() {
+        if let Some(owned) = self.file.take().or_else(|| self.identity_handle.take()) {
             let _ = self.dir.remove_staging_if_owned(&self.staging, &owned);
         }
     }

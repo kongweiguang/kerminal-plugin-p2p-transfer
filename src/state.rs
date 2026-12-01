@@ -1,13 +1,13 @@
 //! 发送/接收双状态机与声明式 Native UI 快照投影。
 //! @author kongweiguang
 //!
-//! 所有状态统一由 Sidecar 单一源头维护，视图关闭后重开直接回放当前快照，
-//! 避免前端缓存与真实运行态漂移。
+//! 所有状态统一由 Sidecar 单一源头维护，视图关闭后重开直接回放当前快照；
+//! 动作回执与后台进度推送均按领域做精准局部 Patch，绝不覆盖用户另一页签或同页签未提交草稿。
 
 use std::sync::Mutex;
 
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::{
     error::AppResult,
@@ -48,6 +48,8 @@ pub enum SendPhase {
     Idle,
     Starting,
     Waiting,
+    /// 对方已通过鉴权连接，正在接收端面板预览清单等待确认。
+    AwaitingConfirm,
     Transferring,
     Completed,
     Stopping,
@@ -166,19 +168,35 @@ impl State {
     }
 }
 
-/// 将运行态快照投影为 `resources/views/panel.json` 所需的声明式绑定对象。
+/// 将完整运行态快照投影为 `resources/views/panel.json` 所需的声明式绑定对象（仅 `view.open` 使用）。
 pub fn project_view_data(snap: &PanelSnapshot) -> Value {
     let locale = snap.locale;
 
-    let send_idle = matches!(snap.send.phase, SendPhase::Idle | SendPhase::Failed);
+    // Starting / Connecting 期间必须保持原输入卡片可见，让按钮原地展示 busy 转圈，绝不隐藏卡片造成空白抖动。
+    let send_editable = matches!(
+        snap.send.phase,
+        SendPhase::Idle | SendPhase::Failed | SendPhase::Starting
+    );
     let send_starting = snap.send.phase == SendPhase::Starting;
     let send_stopping = snap.send.phase == SendPhase::Stopping;
     let send_waiting = snap.send.phase == SendPhase::Waiting;
+    let send_awaiting = snap.send.phase == SendPhase::AwaitingConfirm;
     let send_transferring = snap.send.phase == SendPhase::Transferring;
     let send_completed = snap.send.phase == SendPhase::Completed;
     let send_active = matches!(
         snap.send.phase,
-        SendPhase::Waiting | SendPhase::Transferring | SendPhase::Completed | SendPhase::Stopping
+        SendPhase::Waiting
+            | SendPhase::AwaitingConfirm
+            | SendPhase::Transferring
+            | SendPhase::Completed
+            | SendPhase::Stopping
+    );
+    let send_show_ticket = matches!(
+        snap.send.phase,
+        SendPhase::Waiting
+            | SendPhase::AwaitingConfirm
+            | SendPhase::Transferring
+            | SendPhase::Stopping
     );
     let send_is_file = snap.send.kind == SendKind::File;
     let send_is_dir = snap.send.kind == SendKind::Directory;
@@ -188,16 +206,22 @@ pub fn project_view_data(snap: &PanelSnapshot) -> Value {
         snap.send.dir_path.as_str()
     };
 
-    let recv_idle = matches!(snap.recv.phase, ReceivePhase::Idle | ReceivePhase::Failed);
+    let recv_editable = matches!(
+        snap.recv.phase,
+        ReceivePhase::Idle | ReceivePhase::Failed | ReceivePhase::Connecting
+    );
     let recv_connecting = snap.recv.phase == ReceivePhase::Connecting;
     let recv_preview = snap.recv.phase == ReceivePhase::PreviewReady;
-    let recv_receiving = snap.recv.phase == ReceivePhase::Receiving;
+    let recv_receiving = matches!(
+        snap.recv.phase,
+        ReceivePhase::Receiving | ReceivePhase::Cancelling
+    );
     let recv_cancelling = snap.recv.phase == ReceivePhase::Cancelling;
     let recv_completed = snap.recv.phase == ReceivePhase::Completed;
 
     let (top_badge, top_is_direct, top_is_relay, top_is_idle) = compute_top_badge(snap);
     let (send_path_badge, send_path_direct, send_path_relay, send_path_waiting) =
-        format_path_badge(locale, snap.send.path_info, send_waiting);
+        format_send_path_badge(locale, snap.send.path_info, send_waiting, send_awaiting);
     let (recv_path_badge, recv_path_direct, recv_path_relay, recv_path_connecting) =
         format_path_badge(locale, snap.recv.path_info, false);
 
@@ -229,6 +253,21 @@ pub fn project_view_data(snap: &PanelSnapshot) -> Value {
             Locale::En => format!(
                 "Transfer complete: {} (BLAKE3 verified)",
                 format_summary(locale, snap.send.total_files, snap.send.total_bytes)
+            ),
+        }
+    } else {
+        String::new()
+    };
+    let send_show_multi_hint = send_waiting && snap.send.completed_count > 0;
+    let send_multi_hint = if send_show_multi_hint {
+        match locale {
+            Locale::ZhCn => format!(
+                "已成功发送 {} 次 · 当前取件码仍可继续供其他接收方使用",
+                snap.send.completed_count
+            ),
+            Locale::En => format!(
+                "Sent {} time(s) · Ticket remains active for additional receivers",
+                snap.send.completed_count
             ),
         }
     } else {
@@ -296,6 +335,8 @@ pub fn project_view_data(snap: &PanelSnapshot) -> Value {
         send_show_ticket: bool,
         send_show_progress: bool,
         send_completed: bool,
+        send_show_multi_hint: bool,
+        send_multi_hint: String,
         send_target_name: &'a str,
         send_summary: String,
         send_ticket: &'a str,
@@ -342,13 +383,15 @@ pub fn project_view_data(snap: &PanelSnapshot) -> Value {
         send_file_path: &snap.send.file_path,
         send_dir_path: &snap.send.dir_path,
         send_active_path,
-        send_editable: send_idle,
+        send_editable,
         send_starting,
         send_stopping,
         send_active,
-        send_show_ticket: send_waiting || send_transferring,
+        send_show_ticket,
         send_show_progress: send_transferring,
         send_completed,
+        send_show_multi_hint,
+        send_multi_hint,
         send_target_name: &snap.send.target_name,
         send_summary,
         send_ticket: &snap.send.ticket,
@@ -363,7 +406,7 @@ pub fn project_view_data(snap: &PanelSnapshot) -> Value {
 
         recv_ticket: &snap.recv.ticket_input,
         recv_save_dir: &snap.recv.save_dir,
-        recv_editable: recv_idle,
+        recv_editable,
         recv_connecting,
         recv_preview,
         recv_receiving,
@@ -383,18 +426,35 @@ pub fn project_view_data(snap: &PanelSnapshot) -> Value {
     serde_json::to_value(data).unwrap_or_else(|_| json!({}))
 }
 
-/// 生成节流增量补丁，只推送进度与路径状态相关字段，避免覆盖用户正在输入的草稿。
-pub fn project_progress_patch(snap: &PanelSnapshot) -> Value {
-    let full = project_view_data(snap);
+/// 提取指定白名单键的子集对象，确保局部 Patch 绝不意外覆盖其他草稿字段。
+fn pick_keys(full: &Value, keys: &[&str]) -> Value {
     let Some(obj) = full.as_object() else {
         return json!({});
     };
-    let mut patch = serde_json::Map::new();
-    for key in [
+    let mut patch = Map::new();
+    for key in keys {
+        if let Some(val) = obj.get(*key) {
+            patch.insert((*key).to_owned(), val.clone());
+        }
+    }
+    Value::Object(patch)
+}
+
+/// 发送页签动作专用补丁：只更新顶栏与 `send_*` 字段，绝不覆盖用户「接收」页签未提交的取件码或保存目录。
+pub fn project_send_action_patch(snap: &PanelSnapshot, include_paths: bool) -> Value {
+    let full = project_view_data(snap);
+    let mut keys = vec![
         "top_badge",
         "top_is_direct",
         "top_is_relay",
         "top_is_idle",
+        "relay_hint",
+        "error",
+        "show_error",
+        "send_kind",
+        "send_is_file",
+        "send_is_dir",
+        "send_active_path",
         "send_editable",
         "send_starting",
         "send_stopping",
@@ -402,6 +462,12 @@ pub fn project_progress_patch(snap: &PanelSnapshot) -> Value {
         "send_show_ticket",
         "send_show_progress",
         "send_completed",
+        "send_show_multi_hint",
+        "send_multi_hint",
+        "send_target_name",
+        "send_summary",
+        "send_ticket",
+        "send_copy_label",
         "send_path_badge",
         "send_path_direct",
         "send_path_relay",
@@ -409,12 +475,37 @@ pub fn project_progress_patch(snap: &PanelSnapshot) -> Value {
         "send_progress",
         "send_progress_text",
         "send_done_notice",
+    ];
+    if include_paths {
+        keys.push("send_file_path");
+        keys.push("send_dir_path");
+    }
+    pick_keys(&full, &keys)
+}
+
+/// 接收页签动作专用补丁：只更新顶栏与 `recv_*` 字段，按需包含草稿字段，绝不覆盖「发送」页签输入。
+pub fn project_recv_action_patch(
+    snap: &PanelSnapshot,
+    include_ticket: bool,
+    include_save_dir: bool,
+) -> Value {
+    let full = project_view_data(snap);
+    let mut keys = vec![
+        "top_badge",
+        "top_is_direct",
+        "top_is_relay",
+        "top_is_idle",
+        "relay_hint",
+        "error",
+        "show_error",
         "recv_editable",
         "recv_connecting",
         "recv_preview",
         "recv_receiving",
         "recv_cancelling",
         "recv_completed",
+        "recv_preview_name",
+        "recv_summary",
         "recv_path_badge",
         "recv_path_direct",
         "recv_path_relay",
@@ -422,14 +513,60 @@ pub fn project_progress_patch(snap: &PanelSnapshot) -> Value {
         "recv_progress",
         "recv_progress_text",
         "recv_done_notice",
-        "error",
-        "show_error",
-    ] {
-        if let Some(val) = obj.get(key) {
-            patch.insert(key.to_owned(), val.clone());
-        }
+    ];
+    if include_ticket {
+        keys.push("recv_ticket");
     }
-    Value::Object(patch)
+    if include_save_dir {
+        keys.push("recv_save_dir");
+    }
+    pick_keys(&full, &keys)
+}
+
+/// 后台节流推送补丁：仅含只读运行态字段（进度、路径、阶段开关、错误），绝不覆盖任何输入框草稿。
+pub fn project_progress_patch(snap: &PanelSnapshot) -> Value {
+    let full = project_view_data(snap);
+    pick_keys(
+        &full,
+        &[
+            "top_badge",
+            "top_is_direct",
+            "top_is_relay",
+            "top_is_idle",
+            "send_editable",
+            "send_starting",
+            "send_stopping",
+            "send_active",
+            "send_show_ticket",
+            "send_show_progress",
+            "send_completed",
+            "send_show_multi_hint",
+            "send_multi_hint",
+            "send_ticket",
+            "send_path_badge",
+            "send_path_direct",
+            "send_path_relay",
+            "send_path_waiting",
+            "send_progress",
+            "send_progress_text",
+            "send_done_notice",
+            "recv_editable",
+            "recv_connecting",
+            "recv_preview",
+            "recv_receiving",
+            "recv_cancelling",
+            "recv_completed",
+            "recv_path_badge",
+            "recv_path_direct",
+            "recv_path_relay",
+            "recv_path_connecting",
+            "recv_progress",
+            "recv_progress_text",
+            "recv_done_notice",
+            "error",
+            "show_error",
+        ],
+    )
 }
 
 fn compute_top_badge(snap: &PanelSnapshot) -> (String, bool, bool, bool) {
@@ -439,7 +576,10 @@ fn compute_top_badge(snap: &PanelSnapshot) -> (String, bool, bool, bool) {
         ReceivePhase::Receiving | ReceivePhase::PreviewReady
     ) {
         Some(snap.recv.path_info)
-    } else if matches!(snap.send.phase, SendPhase::Transferring) {
+    } else if matches!(
+        snap.send.phase,
+        SendPhase::Transferring | SendPhase::AwaitingConfirm
+    ) {
         Some(snap.send.path_info)
     } else {
         None
@@ -458,6 +598,23 @@ fn compute_top_badge(snap: &PanelSnapshot) -> (String, bool, bool, bool) {
         );
     }
     (locale.pick("空闲", "Idle").to_owned(), false, false, true)
+}
+
+fn format_send_path_badge(
+    locale: Locale,
+    info: ConnectionPathInfo,
+    waiting: bool,
+    awaiting_confirm: bool,
+) -> (String, bool, bool, bool) {
+    if awaiting_confirm {
+        let (base, direct, relay, connecting) = format_path_badge(locale, info, false);
+        let label = match locale {
+            Locale::ZhCn => format!("对方已连接（待确认）· {base}"),
+            Locale::En => format!("Peer connected (previewing) · {base}"),
+        };
+        return (label, direct, relay, connecting);
+    }
+    format_path_badge(locale, info, waiting)
 }
 
 fn format_path_badge(
@@ -508,14 +665,8 @@ fn format_relay_hint(locale: Locale, policy: &RelayPolicy) -> String {
             )
             .to_owned(),
         RelayPolicy::Custom(urls) => match locale {
-            Locale::ZhCn => format!(
-                "中继策略：自定义中继（{} 个节点，优先直连）",
-                urls.len()
-            ),
-            Locale::En => format!(
-                "Relay: Custom ({} server(s), direct preferred)",
-                urls.len()
-            ),
+            Locale::ZhCn => format!("中继策略：自定义中继（{} 个节点，优先直连）", urls.len()),
+            Locale::En => format!("Relay: Custom ({} server(s), direct preferred)", urls.len()),
         },
         RelayPolicy::Disabled => locale
             .pick(

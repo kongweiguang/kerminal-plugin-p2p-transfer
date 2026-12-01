@@ -22,6 +22,8 @@
     "send_show_ticket": false,
     "send_show_progress": false,
     "send_completed": false,
+    "send_show_multi_hint": false,
+    "send_multi_hint": "",
     "send_target_name": "",
     "send_summary": "",
     "send_ticket": "",
@@ -260,6 +262,13 @@
                             "text": "$send_progress_text"
                           }
                         ]
+                      },
+                      {
+                        "type": "text",
+                        "appearance": "caption",
+                        "tone": "muted",
+                        "text": "$send_multi_hint",
+                        "visible": "$send_show_multi_hint"
                       },
                       {
                         "type": "notice",

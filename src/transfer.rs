@@ -2,7 +2,6 @@
 //! @author kongweiguang
 
 use std::{
-    io::{Read, Write},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -15,7 +14,10 @@ use iroh::{
     Endpoint,
     endpoint::{Connection, RecvStream, SendStream},
 };
-use tokio::time::timeout;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    time::timeout,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -131,12 +133,13 @@ async fn finish_and_await_peer_close(send: &mut SendStream, conn: &Connection) {
     let _ = timeout(Duration::from_secs(2), conn.closed()).await;
 }
 
-/// 发送端处理单个入站 QUIC 连接：首帧鉴权 -> 发清单 -> 等确认 -> 流式传文件 + BLAKE3 -> 等落盘确认。
+/// 发送端处理单个入站 QUIC 连接：首帧鉴权 -> 通知对端已连接 -> 发清单 -> 等确认 -> 异步流式传文件 + BLAKE3 -> 等落盘确认。
 pub async fn serve_connection(
     conn: Connection,
     source: Arc<ShareSource>,
     expected_secret: &SessionSecret,
     progress: Arc<TransferProgress>,
+    on_peer_connected: impl FnOnce() + Send,
     on_transfer_started: impl FnOnce() + Send,
     cancel: CancellationToken,
 ) -> AppResult<ServeOutcome> {
@@ -192,16 +195,23 @@ pub async fn serve_connection(
 
     let manifest = build_manifest(&source);
     let items = source.file_items();
+    progress.set_path_info(inspect_connection_path(&conn));
+    on_peer_connected();
     write_frame(&mut send, &ServerMessage::Manifest(manifest)).await?;
 
-    // 等待接收方在 UI 预览后决定开始接收还是取消。
-    let decision: ClientMessage = tokio::select! {
-        _ = cancel.cancelled() => {
-            let _ = write_frame(&mut send, &ServerMessage::Cancelled).await;
-            finish_and_await_peer_close(&mut send, &conn).await;
-            return Err(AppError::new(ErrorCode::Cancelled, "cancelled"));
+    // 等待接收方在 UI 预览后决定开始接收还是取消；期间持续定期刷新路径状态以实时反映打洞升级。
+    let decision: ClientMessage = loop {
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                let _ = write_frame(&mut send, &ServerMessage::Cancelled).await;
+                finish_and_await_peer_close(&mut send, &conn).await;
+                return Err(AppError::new(ErrorCode::Cancelled, "cancelled"));
+            }
+            _ = tokio::time::sleep(crate::config::PATH_POLL_INTERVAL) => {
+                progress.set_path_info(inspect_connection_path(&conn));
+            }
+            msg = read_frame(&mut recv) => break msg?,
         }
-        msg = read_frame(&mut recv) => msg?,
     };
     match decision {
         ClientMessage::StartTransfer => {}
@@ -217,19 +227,26 @@ pub async fn serve_connection(
         }
     }
 
+    progress.set_path_info(inspect_connection_path(&conn));
     on_transfer_started();
 
     let mut buffer = vec![0u8; STREAM_CHUNK_BYTES];
     for (index, item) in items.iter().enumerate() {
         if cancel.is_cancelled() {
             let _ = write_frame(&mut send, &ServerMessage::Cancelled).await;
+            finish_and_await_peer_close(&mut send, &conn).await;
             return Err(AppError::new(ErrorCode::Cancelled, "cancelled"));
         }
         progress.set_path_info(inspect_connection_path(&conn));
         let wire_path = item.rel_path.to_wire();
         progress.set_current_file(&wire_path);
 
-        let opened = source.open_item(&item.rel_path)?;
+        let src_for_open = Arc::clone(&source);
+        let rel_for_open = item.rel_path.clone();
+        let opened = tokio::task::spawn_blocking(move || src_for_open.open_item(&rel_for_open))
+            .await
+            .map_err(|err| AppError::new(ErrorCode::Io, err.to_string()))??;
+
         if opened.size != item.size {
             let _ = write_frame(
                 &mut send,
@@ -238,6 +255,7 @@ pub async fn serve_connection(
                 },
             )
             .await;
+            finish_and_await_peer_close(&mut send, &conn).await;
             return Err(AppError::new(
                 ErrorCode::Io,
                 "source file size changed while sending",
@@ -254,16 +272,24 @@ pub async fn serve_connection(
         )
         .await?;
 
-        let mut reader = opened.file;
+        let mut reader = tokio::fs::File::from_std(opened.file);
         let mut hasher = blake3::Hasher::new();
         let mut remaining = opened.size;
         while remaining > 0 {
             if cancel.is_cancelled() {
                 let _ = write_frame(&mut send, &ServerMessage::Cancelled).await;
+                finish_and_await_peer_close(&mut send, &conn).await;
                 return Err(AppError::new(ErrorCode::Cancelled, "cancelled"));
             }
             let want = usize::try_from(remaining.min(buffer.len() as u64)).unwrap_or(buffer.len());
-            let read_len = reader.read(&mut buffer[..want]).map_err(AppError::io)?;
+            let read_len = tokio::select! {
+                _ = cancel.cancelled() => {
+                    let _ = write_frame(&mut send, &ServerMessage::Cancelled).await;
+                    finish_and_await_peer_close(&mut send, &conn).await;
+                    return Err(AppError::new(ErrorCode::Cancelled, "cancelled"));
+                }
+                res = reader.read(&mut buffer[..want]) => res.map_err(AppError::io)?,
+            };
             if read_len == 0 {
                 return Err(AppError::new(
                     ErrorCode::Io,
@@ -275,6 +301,7 @@ pub async fn serve_connection(
             tokio::select! {
                 _ = cancel.cancelled() => {
                     let _ = write_frame(&mut send, &ServerMessage::Cancelled).await;
+                    finish_and_await_peer_close(&mut send, &conn).await;
                     return Err(AppError::new(ErrorCode::Cancelled, "cancelled"));
                 }
                 written = send.write_all(chunk) => {
@@ -356,12 +383,21 @@ impl PreviewSession {
         cancel: CancellationToken,
     ) -> AppResult<ReceiveReceipt> {
         let expected_entries = self.manifest.validate()?;
-        let base_root = ReceiveRoot::open(save_dir)?;
-        let receive_root = if self.manifest.is_dir {
-            base_root.prepare_folder(&self.manifest.root_name)?
-        } else {
-            base_root
-        };
+        let save_dir_owned = save_dir.to_path_buf();
+        let is_dir = self.manifest.is_dir;
+        let root_name_owned = self.manifest.root_name.clone();
+        let receive_root = Arc::new(
+            tokio::task::spawn_blocking(move || {
+                let base_root = ReceiveRoot::open(&save_dir_owned)?;
+                if is_dir {
+                    base_root.prepare_folder(&root_name_owned)
+                } else {
+                    Ok(base_root)
+                }
+            })
+            .await
+            .map_err(|err| AppError::new(ErrorCode::Io, err.to_string()))??,
+        );
 
         write_frame(&mut self.send, &ClientMessage::StartTransfer).await?;
 
@@ -372,6 +408,7 @@ impl PreviewSession {
         for (expected_index, (expected_rel, expected_size)) in expected_entries.iter().enumerate() {
             if cancel.is_cancelled() {
                 let _ = write_frame(&mut self.send, &ClientMessage::Cancel).await;
+                finish_and_await_peer_close(&mut self.send, &self.conn).await;
                 return Err(AppError::new(ErrorCode::Cancelled, "cancelled"));
             }
             progress.set_path_info(inspect_connection_path(&self.conn));
@@ -379,6 +416,7 @@ impl PreviewSession {
             let start_msg: ServerMessage = tokio::select! {
                 _ = cancel.cancelled() => {
                     let _ = write_frame(&mut self.send, &ClientMessage::Cancel).await;
+                    finish_and_await_peer_close(&mut self.send, &self.conn).await;
                     return Err(AppError::new(ErrorCode::Cancelled, "cancelled"));
                 }
                 msg = read_frame(&mut self.recv) => msg?,
@@ -406,7 +444,14 @@ impl PreviewSession {
             }
             progress.set_current_file(&path);
 
-            let mut guard = receive_root.begin_file(expected_rel)?;
+            let root_for_stage = Arc::clone(&receive_root);
+            let rel_for_stage = expected_rel.clone();
+            let mut guard =
+                tokio::task::spawn_blocking(move || root_for_stage.begin_file(&rel_for_stage))
+                    .await
+                    .map_err(|err| AppError::new(ErrorCode::Io, err.to_string()))??;
+            let mut async_file = guard.take_async_writer()?;
+
             let mut hasher = blake3::Hasher::new();
             let mut remaining = size;
             while remaining > 0 {
@@ -414,7 +459,9 @@ impl PreviewSession {
                     usize::try_from(remaining.min(buffer.len() as u64)).unwrap_or(buffer.len());
                 let read_len = tokio::select! {
                     _ = cancel.cancelled() => {
+                        drop(async_file);
                         let _ = write_frame(&mut self.send, &ClientMessage::Cancel).await;
+                        finish_and_await_peer_close(&mut self.send, &self.conn).await;
                         return Err(AppError::new(ErrorCode::Cancelled, "cancelled"));
                     }
                     read = self.recv.read(&mut buffer[..want]) => {
@@ -424,7 +471,7 @@ impl PreviewSession {
                 };
                 let chunk = &buffer[..read_len];
                 hasher.update(chunk);
-                guard.file_mut()?.write_all(chunk).map_err(AppError::io)?;
+                async_file.write_all(chunk).await.map_err(AppError::io)?;
                 remaining -= read_len as u64;
                 total_received += read_len as u64;
                 progress
@@ -435,7 +482,9 @@ impl PreviewSession {
 
             let end_msg: ServerMessage = tokio::select! {
                 _ = cancel.cancelled() => {
+                    drop(async_file);
                     let _ = write_frame(&mut self.send, &ClientMessage::Cancel).await;
+                    finish_and_await_peer_close(&mut self.send, &self.conn).await;
                     return Err(AppError::new(ErrorCode::Cancelled, "cancelled"));
                 }
                 msg = read_frame(&mut self.recv) => msg?,
@@ -460,14 +509,21 @@ impl PreviewSession {
             };
             let actual_hash = hasher.finalize().to_hex().to_string();
             if actual_hash != expected_hash {
-                // `guard` 在此处 Drop，立即删除未提交的损坏暂存文件。
+                // 先释放异步文件句柄再 Drop guard，确保立即按身份清理损坏暂存文件。
+                drop(async_file);
                 return Err(AppError::new(
                     ErrorCode::IntegrityMismatch,
                     format!("blake3 mismatch for {path}"),
                 ));
             }
 
-            let committed_name = guard.commit(expected_rel.file_name())?;
+            async_file.flush().await.map_err(AppError::io)?;
+            let std_file = async_file.into_std().await;
+            let desired_name = expected_rel.file_name().to_owned();
+            let committed_name =
+                tokio::task::spawn_blocking(move || guard.commit_returned(std_file, &desired_name))
+                    .await
+                    .map_err(|err| AppError::new(ErrorCode::Io, err.to_string()))??;
             if !self.manifest.is_dir {
                 last_single_name = committed_name;
             }

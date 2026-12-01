@@ -223,3 +223,57 @@ async fn rpc_lifecycle_start_copy_state_stop_and_shutdown() {
 
     server.await.unwrap().unwrap();
 }
+
+/// 验证领域局部 Patch 约束：`send-*` 不覆盖接收草稿、`recv-paste-ticket` 不覆盖保存目录、过渡态不隐藏卡片。
+#[test]
+fn scoped_patches_preserve_drafts_and_transitions_never_blank_cards() {
+    use kerminal_plugin_p2p_transfer::state::{
+        ReceivePhase, SendPhase, State, project_progress_patch, project_recv_action_patch,
+        project_send_action_patch, project_view_data,
+    };
+
+    let state = State::new(Locale::ZhCn);
+    state
+        .update(|snap| {
+            snap.send.phase = SendPhase::Starting;
+            snap.recv.phase = ReceivePhase::Connecting;
+            snap.send.file_path = "C:/a.bin".into();
+            snap.recv.ticket_input = "kpt1-draft".into();
+            snap.recv.save_dir = "C:/Downloads".into();
+        })
+        .unwrap();
+    let snap = state.snapshot().unwrap();
+
+    // Starting / Connecting 期间输入卡片必须保持可见，按钮原地转圈，杜绝界面闪烁变空白。
+    let full = project_view_data(&snap);
+    assert_eq!(full["send_editable"], true);
+    assert_eq!(full["send_starting"], true);
+    assert_eq!(full["recv_editable"], true);
+    assert_eq!(full["recv_connecting"], true);
+
+    // send 动作补丁绝不能携带 recv 草稿字段。
+    let send_patch = project_send_action_patch(&snap, false);
+    assert!(send_patch.get("recv_ticket").is_none());
+    assert!(send_patch.get("recv_save_dir").is_none());
+
+    // 粘贴取件码补丁只写 recv_ticket，绝不覆盖用户刚选好的 recv_save_dir 或 send_file_path。
+    let paste_patch = project_recv_action_patch(&snap, true, false);
+    assert_eq!(paste_patch["recv_ticket"], "kpt1-draft");
+    assert!(paste_patch.get("recv_save_dir").is_none());
+    assert!(paste_patch.get("send_file_path").is_none());
+
+    // 后台进度节流补丁绝不包含任何输入草稿字段。
+    let progress_patch = project_progress_patch(&snap);
+    for draft_key in [
+        "send_kind",
+        "send_file_path",
+        "send_dir_path",
+        "recv_ticket",
+        "recv_save_dir",
+    ] {
+        assert!(
+            progress_patch.get(draft_key).is_none(),
+            "progress patch must not overwrite draft key `{draft_key}`"
+        );
+    }
+}

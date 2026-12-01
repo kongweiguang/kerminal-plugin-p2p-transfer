@@ -1,9 +1,12 @@
-//! 插件业务控制器：编排发送分享、接收预览与落盘、超时回收、路径监测与进度推送。
+//! 插件业务控制器：编排发送分享、接收预览与落盘、超时回收、预览期路径/断连监测与代次隔离清理。
 //! @author kongweiguang
 
 use std::{
     path::PathBuf,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -25,28 +28,34 @@ use crate::{
     transfer::{
         PreviewSession, ServeOutcome, TransferProgress, connect_and_preview, serve_connection,
     },
-    transport::{PluginSettings, bind_endpoint, close_endpoint_bounded},
+    transport::{PluginSettings, bind_endpoint, close_endpoint_bounded, inspect_connection_path},
 };
 
 struct ActiveShare {
+    generation: u64,
     endpoint: Endpoint,
     cancel: CancellationToken,
     task: JoinHandle<()>,
 }
 
 struct ActiveReceive {
+    generation: u64,
     endpoint: Endpoint,
     cancel: CancellationToken,
     preview: Option<PreviewSession>,
+    /// 预览期间持续刷新路径升级（Relay -> Direct）并监听发送端提前关闭。
+    preview_monitor_cancel: Option<CancellationToken>,
+    preview_monitor: Option<JoinHandle<()>>,
     task: Option<JoinHandle<()>>,
 }
 
-/// 核心控制器：封装所有异步网络与文件任务，保证同一方向状态转换互斥且关闭时完整回收。
+/// 核心控制器：封装所有异步网络与文件任务，通过单调代次 ID 保证任意退出路径完整回收且零并发误清。
 pub struct Controller {
     pub state: Arc<State>,
     settings: Mutex<PluginSettings>,
     active_share: Mutex<Option<ActiveShare>>,
     active_receive: Mutex<Option<ActiveReceive>>,
+    next_generation: AtomicU64,
     notify_tx: watch::Sender<u64>,
 }
 
@@ -59,8 +68,13 @@ impl Controller {
             settings: Mutex::new(PluginSettings::default()),
             active_share: Mutex::new(None),
             active_receive: Mutex::new(None),
+            next_generation: AtomicU64::new(1),
             notify_tx,
         }
+    }
+
+    fn alloc_generation(&self) -> u64 {
+        self.next_generation.fetch_add(1, Ordering::Relaxed)
     }
 
     /// 订阅后台进度/路径/生命周期变化通知，供视图层节流广播 `view.update`。
@@ -115,6 +129,7 @@ impl Controller {
                 SendKind::Directory => snap.send.dir_path = trimmed.to_owned(),
             }
             snap.send.copied = false;
+            snap.send.completed_count = 0;
         })?;
         self.bump_revision();
 
@@ -166,6 +181,7 @@ impl Controller {
         let total_bytes = source.total_bytes();
         let target_name = source.root_name().to_owned();
         let cancel = CancellationToken::new();
+        let generation = self.alloc_generation();
 
         self.state.update(|snap| {
             snap.send.phase = SendPhase::Waiting;
@@ -190,11 +206,20 @@ impl Controller {
 
         let task = tokio::spawn(async move {
             controller
-                .run_share_loop(ep_clone, source, secret, ttl, allow_multi, task_cancel)
+                .run_share_loop(
+                    generation,
+                    ep_clone,
+                    source,
+                    secret,
+                    ttl,
+                    allow_multi,
+                    task_cancel,
+                )
                 .await;
         });
 
         *self.active_share.lock().await = Some(ActiveShare {
+            generation,
             endpoint,
             cancel,
             task,
@@ -202,9 +227,11 @@ impl Controller {
         Ok(())
     }
 
-    /// 发送端后台监听循环：接受入站连接、限制鉴权失败次数、到期自动停止并安全回收端点。
+    /// 发送端后台监听循环：接受入站连接、限制鉴权失败次数、到期自动停止并按代次安全清空槽位。
+    #[allow(clippy::too_many_arguments)]
     async fn run_share_loop(
         self: Arc<Self>,
+        generation: u64,
         endpoint: Endpoint,
         source: Arc<ShareSource>,
         secret: SessionSecret,
@@ -248,13 +275,26 @@ impl Controller {
             let monitor_task =
                 self.spawn_send_progress_monitor(Arc::clone(&progress), monitor_cancel.clone());
 
+            let state_for_peer = Arc::clone(&self.state);
+            let notify_for_peer = self.notify_tx.clone();
+            let progress_for_peer = Arc::clone(&progress);
             let state_for_start = Arc::clone(&self.state);
             let notify_for_start = self.notify_tx.clone();
+
             let outcome = serve_connection(
                 conn,
                 Arc::clone(&source),
                 &secret,
                 Arc::clone(&progress),
+                move || {
+                    let path_info = progress_for_peer.path_info();
+                    let _ = state_for_peer.update(|snap| {
+                        snap.send.phase = SendPhase::AwaitingConfirm;
+                        snap.send.path_info = path_info;
+                        snap.error = None;
+                    });
+                    notify_for_peer.send_modify(|rev| *rev = rev.wrapping_add(1));
+                },
                 move || {
                     let _ = state_for_start.update(|snap| {
                         snap.send.phase = SendPhase::Transferring;
@@ -276,6 +316,8 @@ impl Controller {
                     let _ = self.state.update(|snap| {
                         snap.send.bytes_done = snap.send.total_bytes;
                         snap.send.files_done = snap.send.total_files;
+                        snap.send.speed_bps = 0;
+                        snap.send.current_file.clear();
                         snap.send.completed_count += 1;
                         if allow_multi {
                             snap.send.phase = SendPhase::Waiting;
@@ -316,6 +358,7 @@ impl Controller {
                     let _ = self.state.update(|snap| {
                         snap.send.phase = SendPhase::Waiting;
                         snap.send.speed_bps = 0;
+                        snap.send.current_file.clear();
                         snap.error = Some(snap.locale.error_message(err.code));
                     });
                     self.bump_revision();
@@ -324,10 +367,11 @@ impl Controller {
         }
 
         close_endpoint_bounded(&endpoint, SHUTDOWN_TIMEOUT).await;
+        // 按代次精确释放：无论何种退出路径（正常完成、TTL 过期、多次鉴权熔断、手动停止）均释放自己，绝不遗留死锁槽位，也不误清新一代任务。
         let mut guard = self.active_share.lock().await;
         if guard
             .as_ref()
-            .is_some_and(|active| active.cancel.is_cancelled() || !allow_multi)
+            .is_some_and(|active| active.generation == generation)
         {
             *guard = None;
         }
@@ -354,13 +398,14 @@ impl Controller {
             snap.send.speed_bps = 0;
             snap.send.current_file.clear();
             snap.send.copied = false;
+            snap.send.completed_count = 0;
             snap.error = None;
         })?;
         self.bump_revision();
         Ok(())
     }
 
-    /// 接收阶段 1：解析取件码 -> 拨号对端 -> 拉取清单并进入预览确认态。
+    /// 接收阶段 1：解析取件码 -> 拨号对端 -> 拉取清单并进入预览确认态（含实时打洞路径升级与断连监测）。
     pub async fn connect_receive_preview(
         self: &Arc<Self>,
         raw_ticket: &str,
@@ -414,6 +459,8 @@ impl Controller {
 
         let path_info = preview.path_info();
         let manifest = preview.manifest.clone();
+        let conn_for_watch = preview.conn.clone();
+        let generation = self.alloc_generation();
 
         self.state.update(|snap| {
             snap.recv.phase = ReceivePhase::PreviewReady;
@@ -431,18 +478,30 @@ impl Controller {
         })?;
         self.bump_revision();
 
+        // 预览期间持续观测连接路径升级（Relay -> Direct）与对端提前关闭。
+        let preview_monitor_cancel = cancel.child_token();
+        let preview_monitor = self.spawn_preview_path_watcher(
+            generation,
+            conn_for_watch,
+            endpoint.clone(),
+            preview_monitor_cancel.clone(),
+        );
+
         *self.active_receive.lock().await = Some(ActiveReceive {
+            generation,
             endpoint,
             cancel,
             preview: Some(preview),
+            preview_monitor_cancel: Some(preview_monitor_cancel),
+            preview_monitor: Some(preview_monitor),
             task: None,
         });
         Ok(())
     }
 
-    /// 接收阶段 2：用户确认预览后启动后台流式接收与 BLAKE3 校验落盘。
+    /// 接收阶段 2：用户确认预览后启动后台异步流式接收与 BLAKE3 校验落盘。
     pub async fn confirm_receive(self: &Arc<Self>) -> AppResult<()> {
-        let (preview, save_dir, cancel, endpoint) = {
+        let (generation, preview, save_dir, cancel, endpoint, monitor_cancel, monitor_handle) = {
             let mut guard = self.active_receive.lock().await;
             let Some(active) = guard.as_mut() else {
                 return Err(AppError::new(ErrorCode::InvalidInput, "no active preview"));
@@ -452,12 +511,22 @@ impl Controller {
             };
             let save_dir = self.state.snapshot()?.recv.save_dir;
             (
+                active.generation,
                 preview,
                 PathBuf::from(save_dir),
                 active.cancel.clone(),
                 active.endpoint.clone(),
+                active.preview_monitor_cancel.take(),
+                active.preview_monitor.take(),
             )
         };
+
+        if let Some(mc) = monitor_cancel {
+            mc.cancel();
+        }
+        if let Some(mh) = monitor_handle {
+            let _ = mh.await;
+        }
 
         let total_files = preview.manifest.total_files;
         let total_bytes = preview.manifest.total_bytes;
@@ -508,10 +577,21 @@ impl Controller {
                 }
             }
             controller.bump_revision();
-            *controller.active_receive.lock().await = None;
+
+            let mut guard = controller.active_receive.lock().await;
+            if guard
+                .as_ref()
+                .is_some_and(|active| active.generation == generation)
+            {
+                *guard = None;
+            }
         });
 
-        if let Some(active) = self.active_receive.lock().await.as_mut() {
+        let mut guard = self.active_receive.lock().await;
+        if let Some(active) = guard
+            .as_mut()
+            .filter(|active| active.generation == generation)
+        {
             active.task = Some(task);
         }
         Ok(())
@@ -525,11 +605,17 @@ impl Controller {
                 snap.recv.phase = ReceivePhase::Cancelling;
             });
             self.bump_revision();
+            if let Some(mc) = active.preview_monitor_cancel {
+                mc.cancel();
+            }
             active.cancel.cancel();
             if let Some(preview) = active.preview {
                 preview.reject().await;
             }
             close_endpoint_bounded(&active.endpoint, SHUTDOWN_TIMEOUT).await;
+            if let Some(mh) = active.preview_monitor {
+                let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, mh).await;
+            }
             if let Some(task) = active.task {
                 let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, task).await;
             }
@@ -583,6 +669,59 @@ impl Controller {
             snap.error = Some(snap.locale.error_message(err.code));
         });
         self.bump_revision();
+    }
+
+    /// 预览期路径观测任务：实时反映 Relay -> Direct 打洞升级，并在发送端提前关闭时自动退出预览。
+    fn spawn_preview_path_watcher(
+        self: &Arc<Self>,
+        generation: u64,
+        conn: iroh::endpoint::Connection,
+        endpoint: Endpoint,
+        cancel: CancellationToken,
+    ) -> JoinHandle<()> {
+        let controller = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = conn.closed() => {
+                        // 若此时仍在预览态，说明发送端已主动停止分享或链路断开，自动清理预览并提示。
+                        let mut guard = controller.active_receive.lock().await;
+                        if guard.as_ref().is_some_and(|a| a.generation == generation && a.preview.is_some()) {
+                            let stale = guard.take();
+                            drop(guard);
+                            if let Some(active) = stale {
+                                drop(active.preview);
+                                close_endpoint_bounded(&endpoint, SHUTDOWN_TIMEOUT).await;
+                            }
+                            let _ = controller.state.update(|snap| {
+                                snap.recv.phase = ReceivePhase::Failed;
+                                snap.error = Some(snap.locale.pick(
+                                    "发送端已停止分享或连接已断开，请确认分享仍处于开启状态。",
+                                    "Sender stopped sharing or connection closed.",
+                                ).to_owned());
+                            });
+                            controller.bump_revision();
+                        }
+                        return;
+                    }
+                    _ = sleep(PATH_POLL_INTERVAL) => {
+                        let info = inspect_connection_path(&conn);
+                        let changed = controller.state.update(|snap| {
+                            if snap.recv.phase == ReceivePhase::PreviewReady && snap.recv.path_info != info {
+                                snap.recv.path_info = info;
+                                true
+                            } else {
+                                false
+                            }
+                        }).unwrap_or(false);
+                        if changed {
+                            controller.bump_revision();
+                        }
+                    }
+                }
+            }
+        })
     }
 
     fn spawn_send_progress_monitor(

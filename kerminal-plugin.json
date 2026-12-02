@@ -9,7 +9,7 @@
     "zh-CN": "基于 Iroh QUIC 的跨网点对点文件与目录传输。自动尝试 P2P 直连打洞，网络受限时无缝回退端到端加密中继；支持取件码分享、接收前清单预览、流式 BLAKE3 校验与自定义中继。",
     "en": "Cross-network peer-to-peer file and folder transfer powered by Iroh QUIC. Automatically hole-punches direct paths with end-to-end encrypted relay fallback, transfer preview, streaming BLAKE3 verification, and custom relays."
   },
-  "version": "0.1.0",
+  "version": "0.1.1",
   "api": ">=1.1.0 <2.0.0",
   "publisher": "kongweiguang",
   "license": "GPL-3.0-or-later",
